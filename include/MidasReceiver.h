@@ -7,9 +7,11 @@
 #include <vector>
 #include <mutex>
 #include <condition_variable>
+#include <functional>
 #include <string>
 #include <chrono>
 #include <memory>
+#include <cstdint>
 #include "midas.h"
 #include "midasio.h"
 
@@ -26,6 +28,7 @@ struct MidasReceiverConfig {
     int eventID = EVENTID_ALL;
     bool getAllEvents = true;
     size_t maxBufferSize = 1000;
+    size_t readCacheSizeBytes = 100000;
     int cmYieldTimeout = 300;
     std::vector<TransitionRegistration> transitionRegistrations {
         {TR_START, 100},
@@ -36,11 +39,26 @@ struct MidasReceiverConfig {
     };
 };
 
+struct MidasReceiverStatistics {
+    std::uint64_t eventsReceived = 0;
+    std::uint64_t eventsConsumed = 0;
+    std::uint64_t eventsDropped = 0;
+    std::uint64_t bytesReceived = 0;
+    std::uint64_t queueHighWatermark = 0;
+    std::uint64_t queueDepth = 0;
+    std::uint64_t totalQueueLatencyNanoseconds = 0;
+};
+
 class MidasReceiver {
 public:
     struct TimedEvent {
+        TimedEvent(const void* data, std::size_t size);
+
         std::chrono::system_clock::time_point timestamp;
-        std::shared_ptr<TMEvent> event;
+        std::chrono::steady_clock::time_point steadyTimestamp;
+        std::chrono::steady_clock::time_point dequeuedSteadyTimestamp;
+        std::size_t queueDepthAtDequeue = 0;
+        TMEvent event;
     };
 
     struct TimedMessage {
@@ -59,6 +77,16 @@ public:
     void init(const MidasReceiverConfig& config, bool fromDefault = false);
     void start();
     void stop();
+
+    // Removes and returns the oldest unread events. Unlike getLatestEvents(),
+    // this API gives every queued event to exactly one consumer.
+    std::vector<std::shared_ptr<TimedEvent>> takeEvents(size_t maximumCount);
+    std::vector<std::shared_ptr<TimedEvent>> waitForEvents(
+        size_t maximumCount,
+        std::chrono::milliseconds timeout);
+    size_t pendingEventCount() const;
+    MidasReceiverStatistics statistics() const;
+    void setEventAvailableCallback(std::function<void()> callback);
 
     std::vector<std::shared_ptr<TimedEvent>> getWholeBuffer();
     std::vector<std::shared_ptr<TimedEvent>> getLatestEvents(size_t n);
@@ -99,22 +127,29 @@ private:
     int eventID;
     bool getAllEvents;
     size_t maxBufferSize;
+    size_t readCacheSizeBytes;
     int cmYieldTimeout;
 
     HNDLE hBufEvent;
     INT requestID;
 
-    std::vector<int> serialNumbers = std::vector<int>(10, 0);
-    bool firstEvent = true;
-    size_t countMismatches = 0;
-    size_t eventByteCount = 0;
+
+    std::atomic<std::uint64_t> eventsReceived{0};
+    std::atomic<std::uint64_t> eventsConsumed{0};
+    std::atomic<std::uint64_t> eventsDropped{0};
+    std::atomic<std::uint64_t> bytesReceived{0};
+    std::atomic<std::uint64_t> queueHighWatermark{0};
+    std::atomic<std::uint64_t> totalQueueLatencyNanoseconds{0};
 
     std::deque<std::shared_ptr<TimedEvent>> eventBuffer;
     std::deque<TimedMessage> messageBuffer;
     std::deque<TimedTransition> transitionBuffer;
 
-    std::mutex eventBufferMutex, messageBufferMutex, transitionBufferMutex;
+    mutable std::mutex eventBufferMutex;
+    mutable std::mutex eventCallbackMutex;
+    std::mutex messageBufferMutex, transitionBufferMutex;
     std::condition_variable bufferCV;
+    std::function<void()> eventAvailableCallback;
 
     std::thread workerThread;
     std::atomic<bool> running;

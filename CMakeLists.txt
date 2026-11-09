@@ -60,10 +60,10 @@ target_include_directories(midas_receiver PUBLIC
 )
 
 target_link_libraries(midas_receiver PUBLIC
-  ZLIB::ZLIB
   Threads::Threads
   ${MIDASSYS_LIB_DIR}/libmfe.a
   ${MIDASSYS_LIB_DIR}/libmidas.a
+  ZLIB::ZLIB
   ${RT_LIBRARY}
   ${DL_LIBRARY}
 )

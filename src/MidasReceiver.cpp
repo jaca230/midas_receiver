@@ -1,7 +1,9 @@
 #include "MidasReceiver.h"
 
+#include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
 
 #include "odbxx.h"
 
@@ -10,6 +12,11 @@
 // Initialize the static member variables
 MidasReceiver* MidasReceiver::instance = nullptr;
 std::mutex MidasReceiver::initMutex;
+
+MidasReceiver::TimedEvent::TimedEvent(const void* data, std::size_t size)
+    : timestamp(std::chrono::system_clock::now()),
+      steadyTimestamp(std::chrono::steady_clock::now()),
+      event(data, size) {}
 
 // Default constructor calls init() with default config
 MidasReceiver::MidasReceiver() :
@@ -38,6 +45,12 @@ MidasReceiver& MidasReceiver::getInstance() {
 
 // Initialize receiver with config struct
 void MidasReceiver::init(const MidasReceiverConfig& config, bool fromDefault) {
+    if (config.maxBufferSize == 0) {
+        throw std::invalid_argument("MidasReceiver maxBufferSize must be greater than zero");
+    }
+    if (config.cmYieldTimeout < 0) {
+        throw std::invalid_argument("MidasReceiver cmYieldTimeout cannot be negative");
+    }
     // If host or experiment are empty, use environment variables via cm_get_environment
     if (config.host.empty() || config.experiment.empty()) {
         char host_name[HOST_NAME_LENGTH] = {0};
@@ -55,6 +68,7 @@ void MidasReceiver::init(const MidasReceiverConfig& config, bool fromDefault) {
     this->eventID = config.eventID;
     this->getAllEvents = config.getAllEvents;
     this->maxBufferSize = config.maxBufferSize;
+    this->readCacheSizeBytes = config.readCacheSizeBytes;
     this->cmYieldTimeout = config.cmYieldTimeout;
 
     // Save the transition registrations for later use when setting up transitions
@@ -79,6 +93,7 @@ void MidasReceiver::start() {
 void MidasReceiver::stop() {
     if (running) {
         running = false;
+        bufferCV.notify_all();
         if (workerThread.joinable()) {
             workerThread.join();
         }
@@ -103,7 +118,7 @@ void MidasReceiver::run() {
         return;
     }
 
-    status = bm_set_cache_size(hBufEvent, 100000, 0); // Update status if cache size fails
+    status = bm_set_cache_size(hBufEvent, readCacheSizeBytes, 0);
     if (status != BM_SUCCESS) {
         cm_msg(MERROR, "MidasReceiver::run", "Failed to set cache size. Status: %d", status);
         listeningForEvents = false;
@@ -166,36 +181,47 @@ INT MidasReceiver::processTransitionCallback(INT run_number, char* error) {
 
 void MidasReceiver::processEvent(HNDLE hBuf, HNDLE request_id, EVENT_HEADER* pheader, void* pevent) {
     int size = pheader->data_size;
-    int id = pheader->event_id;
-    if (id > 9) id = 9;
-    eventByteCount += size + sizeof(EVENT_HEADER);
+    const auto eventBytes = static_cast<std::uint64_t>(size + sizeof(EVENT_HEADER));
+    eventsReceived.fetch_add(1, std::memory_order_relaxed);
+    bytesReceived.fetch_add(eventBytes, std::memory_order_relaxed);
 
-    if (getAllEvents) {
-        if (!firstEvent && pheader->serial_number != 0 &&
-            static_cast<INT>(pheader->serial_number) != serialNumbers[id] + 1) {
-            cm_msg(MERROR, "processEvent",
-                   "Serial number mismatch: Expected Serial: %d, Actual Serial: %d, Event ID: %d, Size: %d",
-                   serialNumbers[id] + 1, pheader->serial_number, id, size);
-            cm_msg(MERROR, "processEvent", "Event Header: [Event ID: %d, Serial: %d, Data Size: %d]",
-                   pheader->event_id, pheader->serial_number, pheader->data_size);
-            countMismatches++;
-        }
-        serialNumbers[id] = pheader->serial_number;
-    }
-    firstEvent = false;
+    auto newTimedEvent =
+        std::make_shared<TimedEvent>(pheader, size + sizeof(EVENT_HEADER));
 
-    // Create shared_ptr<TimedEvent>
-    auto newTimedEvent = std::make_shared<TimedEvent>();
-    newTimedEvent->timestamp = std::chrono::system_clock::now();
-    newTimedEvent->event = std::make_shared<TMEvent>(pheader, size + sizeof(EVENT_HEADER));
-
+    std::size_t queueDepth = 0;
+    bool becameReady = false;
     {
         std::lock_guard<std::mutex> lock(eventBufferMutex);
         if (eventBuffer.size() >= maxBufferSize) {
             eventBuffer.pop_front();
+            eventsDropped.fetch_add(1, std::memory_order_relaxed);
         }
+        becameReady = eventBuffer.empty();
         eventBuffer.push_back(std::move(newTimedEvent));
-        bufferCV.notify_all();
+        queueDepth = eventBuffer.size();
+    }
+    auto highWatermark = queueHighWatermark.load(std::memory_order_relaxed);
+    while (highWatermark < queueDepth &&
+           !queueHighWatermark.compare_exchange_weak(
+               highWatermark, queueDepth, std::memory_order_relaxed)) {}
+    bufferCV.notify_all();
+    if (becameReady) {
+        std::function<void()> callback;
+        {
+            std::lock_guard<std::mutex> lock(eventCallbackMutex);
+            callback = eventAvailableCallback;
+        }
+        if (callback) {
+            try {
+                callback();
+            } catch (const std::exception& error) {
+                cm_msg(MERROR, "MidasReceiver::processEvent",
+                       "Event-ready callback failed: %s", error.what());
+            } catch (...) {
+                cm_msg(MERROR, "MidasReceiver::processEvent",
+                       "Event-ready callback failed with an unknown exception");
+            }
+        }
     }
 }
 
@@ -235,6 +261,78 @@ INT MidasReceiver::processTransition(INT run_number, char* error) {
     return SUCCESS;
 }
 
+
+std::vector<std::shared_ptr<MidasReceiver::TimedEvent>> MidasReceiver::takeEvents(
+    size_t maximumCount) {
+    std::vector<std::shared_ptr<TimedEvent>> events;
+    if (maximumCount == 0) {
+        return events;
+    }
+
+    const auto consumedAt = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(eventBufferMutex);
+    const auto count = std::min(maximumCount, eventBuffer.size());
+    const auto queueDepthAtDequeue = eventBuffer.size();
+    events.reserve(count);
+    std::uint64_t queueLatency = 0;
+    for (size_t index = 0; index < count; ++index) {
+        auto event = std::move(eventBuffer.front());
+        eventBuffer.pop_front();
+        event->dequeuedSteadyTimestamp = consumedAt;
+        event->queueDepthAtDequeue = queueDepthAtDequeue;
+        queueLatency += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                consumedAt - event->steadyTimestamp).count());
+        events.push_back(std::move(event));
+    }
+    eventsConsumed.fetch_add(count, std::memory_order_relaxed);
+    totalQueueLatencyNanoseconds.fetch_add(queueLatency, std::memory_order_relaxed);
+    return events;
+}
+
+std::vector<std::shared_ptr<MidasReceiver::TimedEvent>> MidasReceiver::waitForEvents(
+    size_t maximumCount,
+    std::chrono::milliseconds timeout) {
+    if (maximumCount == 0) {
+        return {};
+    }
+    {
+        std::unique_lock<std::mutex> lock(eventBufferMutex);
+        bufferCV.wait_for(lock, timeout, [this] {
+            return !running.load(std::memory_order_acquire) || !eventBuffer.empty();
+        });
+    }
+    return takeEvents(maximumCount);
+}
+
+void MidasReceiver::setEventAvailableCallback(std::function<void()> callback) {
+    std::function<void()> installed;
+    {
+        std::lock_guard<std::mutex> lock(eventCallbackMutex);
+        eventAvailableCallback = std::move(callback);
+        installed = eventAvailableCallback;
+    }
+    if (pendingEventCount() != 0 && installed) {
+        installed();
+    }
+}
+
+size_t MidasReceiver::pendingEventCount() const {
+    std::lock_guard<std::mutex> lock(eventBufferMutex);
+    return eventBuffer.size();
+}
+
+MidasReceiverStatistics MidasReceiver::statistics() const {
+    return {
+        eventsReceived.load(std::memory_order_relaxed),
+        eventsConsumed.load(std::memory_order_relaxed),
+        eventsDropped.load(std::memory_order_relaxed),
+        bytesReceived.load(std::memory_order_relaxed),
+        queueHighWatermark.load(std::memory_order_relaxed),
+        pendingEventCount(),
+        totalQueueLatencyNanoseconds.load(std::memory_order_relaxed),
+    };
+}
 
 std::vector<std::shared_ptr<MidasReceiver::TimedEvent>> MidasReceiver::getLatestEvents(size_t n) {
     std::vector<std::shared_ptr<TimedEvent>> events;
@@ -444,4 +542,3 @@ INT MidasReceiver::getStatus() const {
     std::lock_guard<std::mutex> lock(statusMutex); // Locking to ensure thread-safety
     return status;
 }
-

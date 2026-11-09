@@ -8,6 +8,24 @@
 
 This project provides a C++ library and test applications for receiving and processing events from a MIDAS experiment. The receiver connects to the experiment server, requests events, and processes them based on predefined configurations.
 
+## Event consumption
+
+Consumers that must process every event should use `takeEvents(maximumCount)`.
+It removes the oldest queued events and hands each event to exactly one caller.
+The older `getLatestEvents()` methods remain available as non-consuming snapshot
+queries, but selecting the latest N events is not appropriate for a lossless
+pipeline.
+
+Each `TimedEvent` contains wall-clock, steady-clock callback, and dequeue
+timestamps. `statistics()` reports received, consumed and overflow-dropped event
+counts, bytes, queue depth/high-watermark, and accumulated queue residence time.
+`setEventAvailableCallback()` provides an edge-triggered wakeup when the event
+queue changes from empty to non-empty, avoiding a polling thread. Event bytes
+are copied once from MIDAS's transient callback buffer into `TMEvent` storage;
+the event and its metadata share one ownership allocation.
+The MIDAS read cache is configurable with `MidasReceiverConfig::readCacheSizeBytes`;
+set it to zero when minimum callback latency matters more than batched reads.
+
 ## Project Structure
 
 - **bin/**: Contains compiled binaries and test executables.
@@ -75,4 +93,3 @@ or just use
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-

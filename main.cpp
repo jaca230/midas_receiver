@@ -65,7 +65,7 @@ int main(int argc, char* argv[]) {
             std::cout << "\n=== Midas Events (count=" << timedEvents.size() << ") ===" << std::endl;
             for (auto& timedEventPtr : timedEvents) {
                 auto& timedEvent = *timedEventPtr;
-                TMEvent& event = *timedEvent.event;
+                TMEvent& event = timedEvent.event;
                 auto& ts = timedEvent.timestamp;
 
                 event.FindAllBanks();
