@@ -18,6 +18,8 @@
 struct TransitionRegistration {
     int transition;
     int sequence;
+    // Optional owner-specific transition handler; omitted preserves legacy behavior.
+    INT (*callback)(INT, char*) = nullptr;
 };
 
 struct MidasReceiverConfig {

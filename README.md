@@ -93,3 +93,9 @@ or just use
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+Transition registrations may optionally provide an owner callback:
+`{TR_START, 100, my_begin_run_callback}`. The callback has the standard MIDAS
+`INT(INT run_number, char* error)` signature and runs on the receiver's MIDAS
+thread. Omitting it preserves the existing transition-buffer callback. This lets
+consumers place ordered run boundaries alongside their own event processing.

@@ -141,7 +141,7 @@ void MidasReceiver::run() {
     }
 
     for (const auto& reg : transitionRegistrations_) {
-        status = cm_register_transition(reg.transition, MidasReceiver::processTransitionCallback, reg.sequence);
+        status = cm_register_transition(reg.transition, reg.callback ? reg.callback : MidasReceiver::processTransitionCallback, reg.sequence);
         if (status != CM_SUCCESS) {
             cm_msg(MERROR, "MidasReceiver::run",
                    "Failed to register transition callback for %s. Status: %d",
