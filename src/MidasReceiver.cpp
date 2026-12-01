@@ -1,11 +1,13 @@
 #include "MidasReceiver.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 
-#include "odbxx.h"
+#include "mjson.h"
 
 #define MAX_EVENT_SIZE (10 * 1024 * 1024)
 
@@ -512,11 +514,34 @@ std::vector<MidasReceiver::TimedTransition> MidasReceiver::getLatestTransitions(
 
 
 std::string MidasReceiver::getOdb(const std::string& path) {
-    // Connect to the requested ODB path
-    midas::odb o(path);
+    HNDLE database = 0;
+    HNDLE keyHandle = 0;
+    if (cm_get_experiment_database(&database, nullptr) != CM_SUCCESS ||
+        db_find_key(database, 0, path.c_str(), &keyHandle) != DB_SUCCESS) {
+        throw std::runtime_error("Could not open ODB path: " + path);
+    }
+    KEY key{};
+    if (db_get_key(database, keyHandle, &key) != DB_SUCCESS) {
+        throw std::runtime_error("Could not read ODB key: " + path);
+    }
 
-    // Return the JSON representation as a string
-    return o.dump();
+    // odb::dump() does not escape quoted strings, such as client command lines.
+    // Use the same JSON serializer as odbedit, retaining key metadata and case.
+    char* buffer = nullptr;
+    int capacity = 0;
+    int length = 0;
+    const auto status = db_copy_json_save(
+        database, keyHandle, &buffer, &capacity, &length);
+    const std::unique_ptr<char, decltype(&std::free)> owned(buffer, &std::free);
+    if (status != DB_SUCCESS || buffer == nullptr) {
+        throw std::runtime_error("Could not serialize ODB path: " + path);
+    }
+    std::string result(buffer);
+    // Preserve the existing named wrapper for a requested non-root directory.
+    if (key.type == TID_KEY && std::strcmp(key.name, "root") != 0) {
+        result = "{\"" + MJsonNode::Encode(key.name) + "\":" + result + "}";
+    }
+    return result;
 }
 
 
